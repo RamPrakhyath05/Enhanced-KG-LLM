@@ -35,7 +35,11 @@ from src.traversal.path_scoring_traverser import (
     TraversalResult,
     relation_matches_query,
 )
-from src.traversal.seed_resolver import EntitySeedResolver, ResolvedSeed
+from src.traversal.seed_resolver import (
+    EntitySeedResolver,
+    QUERY_TERMS as ROBUST_QUERY_TERMS,
+    ResolvedSeed,
+)
 
 # ============================================================================
 # 1. Query Intent Gating Definitions
@@ -100,13 +104,25 @@ def detect_query_intent(query: str) -> tuple[QueryIntent, dict[str, Any]]:
 # ============================================================================
 
 ROBUST_QUERY_PREFIXES = (
+    "tell me everything about the ", "tell me everything about ",
+    "tell me all about the ", "tell me all about ",
+    "tell me more about the ", "tell me more about ",
+    "tell me about the ", "tell me about ",
+    "give me everything about the ", "give me everything about ",
+    "give me all info about the ", "give me all info about ",
+    "give me all information about the ", "give me all information about ",
+    "give me info about the ", "give me info about ",
+    "give me information about the ", "give me information about ",
+    "what can you tell me about the ", "what can you tell me about ",
+    "what do you know about the ", "what do you know about ",
+    "can you tell me about the ", "can you tell me about ",
     "how many of the ", "how many of ", "how many ",
     "how much of the ", "how much of ", "how much ",
     "who were the ", "who was the ", "who are the ", "who is the ",
     "what were the ", "what was the ", "what are the ", "what is the ",
     "what is a ", "what is an ", "what is ", "what are ",
     "when is the ", "when is ", "when was the ", "when was ",
-    "who is ", "who was ", "tell me about the ", "tell me about ",
+    "who is ", "who was ",
     "where is the ", "where is ", "list all of the ", "list all the ",
     "list all ", "list the ", "name all of the ", "name all the ", "name all ",
 )
@@ -132,20 +148,6 @@ ROBUST_STOP_WORDS = {
     "wouldn't", "you", "your", "yours", "yourself", "yourselves",
     "tell", "show", "find", "give", "name", "list", "present",
     "many", "much", "total", "count", "number", "amount", "several",
-}
-
-ROBUST_QUERY_TERMS = {
-    "direct", "directed", "director", "directing", "made", "make", "makes",
-    "manufacturer", "manufactured", "found", "founder", "founded", "capital",
-    "located", "location", "country", "countries", "film", "movie", "book", "company",
-    "produced", "producer", "created", "creator", "wrote", "write", "written",
-    "state", "states", "border", "borders", "bordering", "boundary", "boundaries",
-    "share", "shares", "shared", "member", "members", "child", "children",
-    "city", "headquarters", "headquarter", "building", "architectural", "style",
-    "situated", "coordinates", "institution", "academic", "discoverer", "inventor",
-    "graduate", "graduated", "river", "birthplace", "island", "continent", "official",
-    "language", "filmed", "developer", "currency", "airline", "hub", "operating",
-    "system", "systems", "actor", "played", "console", "designed", "president",
 }
 
 ROBUST_MENTION_STOP_WORDS = ROBUST_STOP_WORDS | ROBUST_QUERY_TERMS
@@ -226,10 +228,10 @@ class RobustEntitySeedResolver(EntitySeedResolver):
         candidates.sort(key=candidate_salience, reverse=True)
 
         for candidate in candidates:
-            c_key = candidate.casefold()
-            if c_key not in seen and len(candidate) >= 2 and c_key not in filter_words:
-                seen.add(c_key)
-                unique_candidates.append(candidate)
+            c_clean = candidate.strip()
+            if c_clean.lower() not in filter_words and len(c_clean) >= 2 and c_clean not in seen:
+                seen.add(c_clean)
+                unique_candidates.append(c_clean)
         return unique_candidates
 
     def resolve(
@@ -252,6 +254,7 @@ class RobustEntitySeedResolver(EntitySeedResolver):
             for eid in hit.get("entity_ids", []):
                 allowed_entity_ids.add(eid)
 
+        cypher_candidates = list(dict.fromkeys(candidates + [c.title() for c in candidates]))
         cypher = """
         MATCH (e:Entity)
         WHERE e.Entity_Name IN $candidates
@@ -264,7 +267,7 @@ class RobustEntitySeedResolver(EntitySeedResolver):
         LIMIT 60
         """
         try:
-            records = self.db_client.run_query(cypher, {"candidates": candidates[:100]})
+            records = self.db_client.run_query(cypher, {"candidates": cypher_candidates[:100]})
         except Exception:
             records = []
 
@@ -304,7 +307,7 @@ class RobustEntitySeedResolver(EntitySeedResolver):
                 )
             else:
                 term = next(
-                    (candidate for candidate in candidates if candidate.casefold() in aliases),
+                    (candidate for candidate in candidates if candidate.casefold() == name.casefold() or candidate.casefold() in aliases),
                     "",
                 )
             if not term:
@@ -369,7 +372,19 @@ class RobustEntitySeedResolver(EntitySeedResolver):
                 )
 
         ranked = sorted(scored_seeds.values(), key=lambda s: s.confidence, reverse=True)
-        return ranked[:max_seeds]
+        # Non-Maximum Span Suppression (NMS): Discard sub-token fragments if a longer phrase was matched
+        query_lower = query.lower()
+        accepted_spans: list[str] = []
+        filtered_ranked: list[ResolvedSeed] = []
+        for seed in ranked:
+            m = seed.matched_term.lower()
+            occ = query_lower.count(m)
+            claimed = sum(span.count(m) for span in accepted_spans)
+            if occ <= claimed:
+                continue
+            filtered_ranked.append(seed)
+            accepted_spans.append(m)
+        return filtered_ranked[:max_seeds]
 
 
 # ============================================================================
@@ -668,6 +683,9 @@ class EnhancedKGRAGPipeline:
         if verbose:
             print(f"[EnhancedKGRAGPipeline] Warmup completed in {time.perf_counter() - t0:.2f}s")
 
+    # Alias for convenience
+    warm_up = warmup
+
     def _generate_adaptive_grounded_answer(
         self,
         query: str,
@@ -694,9 +712,10 @@ class EnhancedKGRAGPipeline:
             system_instruction = (
                 "You are a factual knowledge-graph reasoning assistant specializing in exact enumeration and counting. "
                 "You must answer using ONLY the provided knowledge-graph evidence. "
+                "Check every single path from Path 1 through to the very last path to ensure no matching entities are missed. "
                 "Count and enumerate all distinct entities matching the requested relation present in the evidence. "
-                "State the exact count of verified distinct entities found in the evidence (e.g. 'Based on the evidence, X has at least N distinct ...:'). "
-                "For every entity mentioned, you MUST cite its corresponding citation tag (e.g. [P1.E1] or [S1]). "
+                "State the exact count of verified distinct entities found in the evidence. "
+                "For every entity mentioned, you MUST cite its corresponding citation tag (e.g. [P1.E1] or [P2.E2]). "
                 "Do not infer or hallucinate entities not shown in the evidence."
             )
         else:
@@ -766,19 +785,30 @@ class EnhancedKGRAGPipeline:
         # Check for multi-hop bridging indicators
         q_lower = query.lower()
         multihop_indicators = (
+            "person who", "the person who", "who built", "who founded", "who created",
+            "who made", "who directed", "who wrote", "who designed", "one who",
             "where the", "of the country", "of the founder", "birthplace of",
             "headquarters of", "developer of", "creator of", "who played",
             "coordinates of", "discoverer of", "inventor of", "graduate from",
             "situated at", "flows through"
         )
         is_multihop = any(ind in q_lower for ind in multihop_indicators)
-        effective_max_hops = 3 if is_multihop else self.traversal_config.max_hops
-        effective_beam_width = max(intent_meta["beam_width"], 12 if is_multihop else 5)
+
+        # For aggregation / set queries, 2 hops is optimal to prevent noisy 3-hop drift while
+        # expanding path cardinality and beam width to harvest all sibling entities.
+        if intent == QueryIntent.SET_AGGREGATION:
+            effective_max_hops = self.traversal_config.max_hops
+            effective_beam_width = max(intent_meta["beam_width"], 20 if is_multihop else 15)
+            effective_max_paths = max(intent_meta["max_paths"], 16 if is_multihop else 12)
+        else:
+            effective_max_hops = 3 if is_multihop else self.traversal_config.max_hops
+            effective_beam_width = max(intent_meta["beam_width"], 12 if is_multihop else 5)
+            effective_max_paths = intent_meta["max_paths"]
 
         adaptive_traversal_config = PathScoringConfig(
             max_hops=effective_max_hops,
             beam_width=effective_beam_width,
-            max_paths=intent_meta["max_paths"],
+            max_paths=effective_max_paths,
             filter_mode=filter_mode or self.traversal_config.filter_mode,
         )
 

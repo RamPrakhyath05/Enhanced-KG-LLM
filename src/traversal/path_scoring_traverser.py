@@ -22,6 +22,10 @@ RELATION_INTENTS = {
     "founder": {"founder", "founded", "founding", "co-founder", "co-founded", "established"},
     "manufacturer": {"manufacturer", "manufactured", "manufacturing", "developer", "developed"},
     "director": {"director", "directed", "directing"},
+    "child": {"child", "children", "son", "sons", "daughter", "daughters", "offspring", "descendant", "descendants"},
+    "builder": {"builder", "built", "commissioned", "constructed", "architect"},
+    "spouse": {"spouse", "wife", "husband", "partner", "married", "marriage"},
+    "parent": {"parent", "parents", "father", "mother"},
 }
 
 

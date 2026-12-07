@@ -51,6 +51,13 @@ class EvidenceContextBuilder:
             raise ValueError("max_description_chars must be non-negative")
         self.max_description_chars = max_description_chars
 
+    @staticmethod
+    def _clean_entity_name(name: str) -> str:
+        """Strip Wikipedia artifact subpages (e.g. '/comments', '/talk') from entity names."""
+        if "/" in name and any(name.endswith(sfx) for sfx in ("/comments", "/talk", "/archive", "/temp")):
+            return name.split("/")[0].strip()
+        return name
+
     def build(
         self,
         result: TraversalResult,
@@ -77,6 +84,7 @@ class EvidenceContextBuilder:
                     eid = getattr(seed, "entity_id", "")
                     ename = getattr(seed, "entity_name", str(eid))
                     raw_desc = getattr(seed, "description", "")
+                ename = self._clean_entity_name(str(ename))
                 desc = self._description(raw_desc, max_chars=400)
                 statement = f"[{label}] {ename} ({eid})"
                 if desc:
@@ -99,7 +107,9 @@ class EvidenceContextBuilder:
             for edge_number, edge in enumerate(path.edges, start=1):
                 citation = f"P{path_number}.E{edge_number}"
                 description = self._description(edge.target_description)
-                statement = f"[{citation}] {edge.source_name} ({edge.source_id}) --{edge.relation_name} ({edge.relation_id})--> {edge.target_name} ({edge.target_id})."
+                src_name = self._clean_entity_name(edge.source_name)
+                tgt_name = self._clean_entity_name(edge.target_name)
+                statement = f"[{citation}] {src_name} ({edge.source_id}) --{edge.relation_name} ({edge.relation_id})--> {tgt_name} ({edge.target_id})."
                 if description:
                     statement += f" Target description: {description}"
                 lines.append(statement)
